@@ -13,6 +13,9 @@ from PyQt6.QtWidgets import (
     QPushButton, QFrame, QLabel, QSizePolicy, QGraphicsDropShadowEffect, QLayout
 )
 from src.ui.mode_icons import get_themed_icon
+from src.core.engine import format_int_in_radix
+
+RADIX_ORDER = ("HEX", "DEC", "OCT", "BIN")
 
 
 class SciDropdownButton(QPushButton):
@@ -107,6 +110,7 @@ class KeypadParenButton(QPushButton):
         self.lbl_badge.setVisible(False)
         self._count = 0
         self._text_color = "#FFFFFF"
+        self._scale = 1.0
 
     def text(self) -> str:
         return self.lbl_paren.text()
@@ -125,11 +129,22 @@ class KeypadParenButton(QPushButton):
 
     def update_theme(self, text_color: str):
         self._text_color = text_color
+        self._apply_label_styles()
+
+    def set_font_scale(self, scale: float):
+        """Keeps the '(' label in step with the keypad's size-based font scaling."""
+        if abs(scale - self._scale) >= 0.05:
+            self._scale = scale
+            self._apply_label_styles()
+
+    def _apply_label_styles(self):
+        paren_px = int(round(17 * self._scale))
+        badge_px = int(round(11 * min(self._scale, 1.6)))
         self.lbl_paren.setStyleSheet(
-            f"background: transparent; border: none; font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif; font-size: 17px; font-weight: 500; color: {text_color};"
+            f"background: transparent; border: none; font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif; font-size: {paren_px}px; font-weight: 500; color: {self._text_color};"
         )
         self.lbl_badge.setStyleSheet(
-            f"background: transparent; border: none; font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif; font-size: 11px; font-weight: 700; color: {text_color};"
+            f"background: transparent; border: none; font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif; font-size: {badge_px}px; font-weight: 700; color: {self._text_color};"
         )
 
     def resizeEvent(self, event):
@@ -162,12 +177,16 @@ class KeypadWidget(QWidget):
     parenthesisClicked = pyqtSignal(str)
     angleModeToggled = pyqtSignal(str)
     feToggled = pyqtSignal(bool)
+    radixSelected = pyqtSignal(str)
 
     def __init__(self, mode: str = "Standard", parent=None):
         super().__init__(parent)
         self.setObjectName("KeypadFrame")
         self.mode = mode
-        self.current_radix = "HEX"
+        self.current_radix = "DEC"
+        self.radix_buttons = {}
+        self._radix_value = 0
+        self._font_scale = 1.0
         self.button_map = {}
         self._current_text_color = "#FFFFFF"
         self._is_2nd_active = False
@@ -235,11 +254,17 @@ class KeypadWidget(QWidget):
             self._build_windows_scientific_layout(master_layout)
 
         elif self.mode == "Programmer":
+            self._build_radix_panel(master_layout)
             grid = QGridLayout()
             grid.setContentsMargins(0, 0, 0, 0)
             grid.setSpacing(2)
             self._build_programmer_grid(grid)
             master_layout.addLayout(grid, stretch=1)
+        else:
+            self.radix_buttons = {}
+        if self.mode != "Programmer":
+            self.radix_buttons = {}
+        QTimer.singleShot(0, self._update_font_scale)
 
     # ─────────────────────────────────────────────────────────────────────────
     # STANDARD MODE (4x6)
@@ -586,19 +611,23 @@ class KeypadWidget(QWidget):
         layout_map = [
             [("Lsh", "fnKey", lambda: self.operatorClicked.emit("<<")),
              ("Rsh", "fnKey", lambda: self.operatorClicked.emit(">>")),
-             ("CE", "fnKey", self.clearClicked),
+             ("mod", "fnKey", lambda: self.operatorClicked.emit("mod")),
+             ("CE", "fnKey", self.clearEntryClicked),
+             ("C", "fnKey", self.clearClicked),
              ("⌫", "fnKey", self.backspaceClicked)],
             [("AND", "fnKey", lambda: self.operatorClicked.emit("AND")),
              ("OR", "fnKey", lambda: self.operatorClicked.emit("OR")),
              ("XOR", "fnKey", lambda: self.operatorClicked.emit("XOR")),
-             ("NOT", "fnKey", lambda: self.unaryFunctionClicked.emit("NOT"))],
+             ("NOT", "fnKey", lambda: self.unaryFunctionClicked.emit("NOT")),
+             ("(", "fnKey", lambda: self.parenthesisClicked.emit("(")),
+             (")", "fnKey", lambda: self.parenthesisClicked.emit(")"))],
             [("A", "fnKey", lambda: self.digitClicked.emit("A")),
              ("B", "fnKey", lambda: self.digitClicked.emit("B")),
              ("7", "numKey", lambda: self.digitClicked.emit("7")),
              ("8", "numKey", lambda: self.digitClicked.emit("8")),
              ("9", "numKey", lambda: self.digitClicked.emit("9")),
              ("÷", "opKey", lambda: self.operatorClicked.emit("÷"))],
-            [("C", "fnKey", lambda: self.digitClicked.emit("C")),
+            [("C ", "fnKey", lambda: self.digitClicked.emit("C")),
              ("D", "fnKey", lambda: self.digitClicked.emit("D")),
              ("4", "numKey", lambda: self.digitClicked.emit("4")),
              ("5", "numKey", lambda: self.digitClicked.emit("5")),
@@ -610,10 +639,8 @@ class KeypadWidget(QWidget):
              ("2", "numKey", lambda: self.digitClicked.emit("2")),
              ("3", "numKey", lambda: self.digitClicked.emit("3")),
              ("−", "opKey", lambda: self.operatorClicked.emit("−"))],
-            [("(", "fnKey", lambda: self.parenthesisClicked.emit("(")),
-             (")", "fnKey", lambda: self.parenthesisClicked.emit(")")),
-             ("+/-", "numKey", self.negateClicked),
-             ("0", "numKey", lambda: self.digitClicked.emit("0")),
+            [("+/-", "numKey", self.negateClicked, 2),
+             ("0", "numKey", lambda: self.digitClicked.emit("0"), 2),
              ("+", "opKey", lambda: self.operatorClicked.emit("+")),
              ("=", "equalsKey", self.equalsClicked)]
         ]
@@ -621,14 +648,81 @@ class KeypadWidget(QWidget):
         self._update_programmer_button_states()
 
     def set_radix(self, radix: str):
-        self.current_radix = radix.upper()
+        radix = (radix or "DEC").upper()
+        if radix not in RADIX_ORDER:
+            radix = "DEC"
+        self.current_radix = radix
         self._update_programmer_button_states()
+        self.update_radix_values(self._radix_value)
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # PROGRAMMER RADIX PANEL (HEX / DEC / OCT / BIN, like Windows Calculator)
+    # ─────────────────────────────────────────────────────────────────────────
+    def _build_radix_panel(self, parent_layout: QVBoxLayout):
+        panel = QFrame()
+        panel.setObjectName("RadixPanel")
+        v = QVBoxLayout(panel)
+        v.setContentsMargins(0, 0, 0, 4)
+        v.setSpacing(0)
+        self.radix_buttons = {}
+        for r in RADIX_ORDER:
+            btn = QPushButton()
+            btn.setProperty("class", "radixRow")
+            btn.setObjectName(f"Radix_{r}")
+            btn.setCheckable(True)
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setToolTip(f"Switch input and display to {r}")
+            # Long BIN strings must never force the window wider
+            btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            btn.clicked.connect(lambda _=False, rr=r: self._on_radix_clicked(rr))
+            v.addWidget(btn)
+            self.radix_buttons[r] = btn
+        parent_layout.addWidget(panel)
+        self.update_radix_values(self._radix_value)
+
+    def _on_radix_clicked(self, radix: str):
+        if radix != self.current_radix:
+            self.radixSelected.emit(radix)
+        else:
+            self.update_radix_values(self._radix_value)
+
+    @staticmethod
+    def _group_digits(text: str, size: int) -> str:
+        neg = text.startswith("-")
+        body = text.lstrip("-")
+        groups = []
+        while body:
+            groups.insert(0, body[-size:])
+            body = body[:-size]
+        out = " ".join(groups) or "0"
+        return f"-{out}" if neg else out
+
+    def update_radix_values(self, value: int):
+        """Shows the current value in every radix; highlights the active one."""
+        try:
+            self._radix_value = int(value)
+        except (TypeError, ValueError):
+            self._radix_value = 0
+        for r, btn in list(self.radix_buttons.items()):
+            try:
+                txt = format_int_in_radix(self._radix_value, r)
+                if r == "HEX":
+                    txt = self._group_digits(txt, 4)
+                elif r == "BIN":
+                    txt = self._group_digits(txt, 4)
+                elif r == "OCT":
+                    txt = self._group_digits(txt, 3)
+                btn.setText(f"{r}    {txt}")
+                btn.setChecked(r == self.current_radix)
+            except RuntimeError:
+                self.radix_buttons.pop(r, None)
 
     def _update_programmer_button_states(self):
         if self.mode != "Programmer":
             return
         rad = self.current_radix.upper()
-        hex_digits = ("A", "B", "C", "D", "E", "F")
+        hex_digits = ("A", "B", "C ", "D", "E", "F")
         oct_disallowed = ("8", "9")
 
         for h in hex_digits:
@@ -652,18 +746,22 @@ class KeypadWidget(QWidget):
     # ─────────────────────────────────────────────────────────────────────────
     def _populate_grid(self, grid: QGridLayout, layout_map: list):
         for r, row in enumerate(layout_map):
-            for c, item in enumerate(row):
-                label, style_class, handler = item
+            col = 0
+            for item in row:
+                label, style_class, handler = item[0], item[1], item[2]
+                col_span = item[3] if len(item) > 3 else 1
+                c = col
+                col += col_span
                 if label == "(":
                     btn = KeypadParenButton(self)
                 else:
-                    btn = QPushButton(label)
+                    btn = QPushButton(label.strip())
                     if label == "⌫":
                         btn.setText("")
                         btn.setIcon(get_themed_icon("Backspace", self._current_text_color, size=20))
                         btn.setIconSize(QSize(20, 20))
                     btn.setProperty("class", f"calcKey {style_class}")
-                    btn.setObjectName(f"Key_{label}")
+                    btn.setObjectName(f"Key_{label.strip()}")
                     btn.setCursor(Qt.CursorShape.PointingHandCursor)
                     btn.setSizePolicy(
                         btn.sizePolicy().Policy.Expanding,
@@ -675,7 +773,7 @@ class KeypadWidget(QWidget):
                     if callable(handler):
                         btn.clicked.connect(handler)
 
-                grid.addWidget(btn, r, c)
+                grid.addWidget(btn, r, c, 1, col_span)
                 self.button_map[label] = btn
 
     def update_open_parentheses_count(self, count: int):
@@ -734,8 +832,57 @@ class KeypadWidget(QWidget):
                 self.func_popover.setVisible(False)
         super().mousePressEvent(event)
 
+    def _update_font_scale(self):
+        """
+        Scales key labels with key size so large/maximized windows don't show tiny text.
+        Font sizes come from the theme stylesheet, so the scaled sizes are applied through
+        this widget's own stylesheet (which wins over inherited rules), only when the
+        scale bucket actually changes.
+        """
+        try:
+            ref = self.button_map.get("=") or self.button_map.get("0")
+            if ref is None:
+                return
+            bw, bh = ref.width(), ref.height()
+        except RuntimeError:
+            return
+        if bw <= 0 or bh <= 0:
+            return
+        scale = max(1.0, min(2.2, min(bh / 53.0, bw / 86.0)))
+        scale = round(scale * 10) / 10.0
+        if abs(scale - self._font_scale) < 0.05 and self.styleSheet():
+            return
+        paren = self.button_map.get("(")
+        if isinstance(paren, KeypadParenButton):
+            try:
+                paren.set_font_scale(scale)
+            except RuntimeError:
+                pass
+        if scale <= 1.0:
+            if self.styleSheet():
+                self.setStyleSheet("")
+            self._font_scale = 1.0
+            return
+        self._font_scale = scale
+        px = lambda base: int(round(base * scale))
+        self.setStyleSheet(
+            f"QPushButton.calcKey {{ font-size: {px(15)}px; }}"
+            f"QPushButton.numKey {{ font-size: {px(17)}px; }}"
+            f"QPushButton.opKey {{ font-size: {px(17)}px; }}"
+            f"QPushButton.fnKey {{ font-size: {px(13)}px; }}"
+            f"QPushButton.equalsKey {{ font-size: {px(18)}px; }}"
+        )
+        icon_px = px(20)
+        btn = self.button_map.get("⌫")
+        if btn:
+            try:
+                btn.setIconSize(QSize(icon_px, icon_px))
+            except RuntimeError:
+                pass
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        QTimer.singleShot(0, self._update_font_scale)
         if hasattr(self, "btn_trig") and hasattr(self, "trig_popover") and self.trig_popover.isVisible():
             btn_pos = self.btn_trig.pos()
             w = 232

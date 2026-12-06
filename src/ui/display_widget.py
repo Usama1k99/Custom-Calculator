@@ -141,6 +141,7 @@ class DualTierDisplay(QFrame):
         self.expression_label.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.expression_label.setToolTip("Click to restore this formula")
         self.expression_label.mousePressEvent = self._on_ribbon_clicked
+        self._ribbon_full_text = ""
         layout.addWidget(self.expression_label)
 
         # ─── TIER 2: LIVE GHOST PREVIEW (DEDICATED SEPARATE ROW) ─────────────
@@ -198,7 +199,7 @@ class DualTierDisplay(QFrame):
         else:
             displayed_trail = ""
 
-        self.expression_label.setText(self._truncate_left(displayed_trail, 45))
+        self._set_ribbon_text(displayed_trail)
 
         if live_preview and live_preview != active_token:
             self.ghost_preview.setText(f"= {live_preview}")
@@ -230,7 +231,7 @@ class DualTierDisplay(QFrame):
         if not ribbon_text.endswith("="):
             ribbon_text = f"{ribbon_text} ="
 
-        self.expression_label.setText(self._truncate_left(ribbon_text, 45))
+        self._set_ribbon_text(ribbon_text)
         self.ghost_preview.setText("")
 
         self._update_display_mode(final_result)
@@ -247,50 +248,66 @@ class DualTierDisplay(QFrame):
             return f"... {text[-(max_chars - 4):]}"
         return text
 
+    def _set_ribbon_text(self, text: str):
+        """
+        Shows the expression ribbon, eliding on the LEFT by actual pixel width (so a wide or
+        maximized window shows the whole formula) while keeping the full formula for restore.
+        """
+        self._ribbon_full_text = text or ""
+        avail = self.expression_label.width() - 4
+        if avail > 40 and text:
+            shown = self.expression_label.fontMetrics().elidedText(text, Qt.TextElideMode.ElideLeft, avail)
+        else:
+            shown = self._truncate_left(text, 45) if text else ""
+        self.expression_label.setText(shown)
+        self.expression_label.setToolTip(text if shown != text else "Click to restore this formula")
+
+    def _apply_display_font_px(self, px: int):
+        # The theme stylesheet sets 'font-size: 44px' on #PrimaryValueDisplay, and a stylesheet
+        # font always beats QWidget.setFont(). The widget's OWN stylesheet takes precedence over
+        # inherited ones, so the auto-fit size must be applied through it.
+        if getattr(self, "_display_font_px", None) == px:
+            return
+        self._display_font_px = px
+        self.primary_display.setStyleSheet(f"QLineEdit#PrimaryValueDisplay {{ font-size: {px}px; }}")
+
     def _auto_scale_font(self, text: str):
         if self._is_error_text(text):
-            font = self.primary_display.font()
-            font.setPointSize(26 if len(text) <= 16 else 18)
-            self.primary_display.setFont(font)
+            self._apply_display_font_px(26 if len(text) <= 16 else 18)
             return
 
-        length = len(text)
-        if length <= 9:
-            font_size = 44
-        elif length <= 13:
-            font_size = 34
-        elif length <= 18:
-            font_size = 26
-        elif length <= 24:
-            font_size = 20
-        elif length <= 32:
-            font_size = 15
-        else:
-            font_size = 12
-
-        # Use QFontMetrics to ensure text never overflows the width of the display edit
+        # Start from the full display size and shrink only as much as the available width
+        # requires (a wide or maximized window keeps long results large and readable).
+        font_size = 44
         available_w = self.primary_display.width() - 24
+        if available_w <= 50:
+            # Not laid out yet: fall back to a length-based estimate
+            length = len(text)
+            font_size = 44 if length <= 9 else 34 if length <= 13 else 26 if length <= 18 else 20 if length <= 24 else 15
         if available_w > 50:
-            test_font = self.primary_display.font()
-            test_font.setPointSize(font_size)
+            test_font = QFont(self.primary_display.font())
+            test_font.setPixelSize(font_size)
             fm = QFontMetrics(test_font)
             while font_size > 11 and fm.horizontalAdvance(text) > available_w:
                 font_size -= 1
-                test_font.setPointSize(font_size)
+                test_font.setPixelSize(font_size)
                 fm = QFontMetrics(test_font)
 
-        font = self.primary_display.font()
         if font_size > 0:
-            font.setPointSize(font_size)
-            self.primary_display.setFont(font)
+            self._apply_display_font_px(font_size)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if hasattr(self, "primary_display"):
             self._auto_scale_font(self.primary_display.text())
+        if hasattr(self, "expression_label"):
+            self._set_ribbon_text(getattr(self, "_ribbon_full_text", ""))
 
     def _on_ribbon_clicked(self, event):
-        text = self.expression_label.text().replace("...", "").replace("=", "").strip()
+        # Restore from the FULL formula, never from the elided label text
+        text = (getattr(self, "_ribbon_full_text", "") or self.expression_label.text()).strip()
+        if text.endswith("="):
+            text = text[:-1].strip()
         if text:
             self.expressionClicked.emit(text)
 

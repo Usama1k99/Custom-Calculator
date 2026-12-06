@@ -112,6 +112,25 @@ if sys.platform == "win32":
             ("rcNormalPosition", RECT),
         ]
 
+    class ACCENTPOLICY(ctypes.Structure):
+        _fields_ = [
+            ("AccentState", ctypes.c_int),
+            ("AccentFlags", ctypes.c_int),
+            ("GradientColor", ctypes.c_uint),
+            ("AnimationId", ctypes.c_int),
+        ]
+
+    class WINDOWCOMPOSITIONATTRIBDATA(ctypes.Structure):
+        _fields_ = [
+            ("Attribute", ctypes.c_int),
+            ("Data", ctypes.c_void_p),
+            ("SizeOfData", ctypes.c_size_t),
+        ]
+
+    WCA_ACCENT_POLICY = 19
+    ACCENT_DISABLED = 0
+    ACCENT_ENABLE_BLURBEHIND = 3
+
     class MSG(ctypes.Structure):
         _fields_ = [
             ("hwnd", ctypes.c_void_p),
@@ -175,16 +194,13 @@ if sys.platform == "win32":
                 if (msg.hwnd or 0) == self.hwnd:
                     if msg.message == WM_NCCALCSIZE:
                         if msg.wParam:
-                            if user32.IsZoomed(wintypes.HWND(self.hwnd)):
-                                params = NCCALCSIZE_PARAMS.from_address(msg.lParam)
-                                monitor = user32.MonitorFromRect(ctypes.byref(params.rgrc[0]), MONITOR_DEFAULTTONEAREST)
-                                if not monitor:
-                                    monitor = user32.MonitorFromWindow(wintypes.HWND(self.hwnd), MONITOR_DEFAULTTONEAREST)
-                                if monitor:
-                                    mi = MONITORINFO()
-                                    mi.cbSize = ctypes.sizeof(MONITORINFO)
-                                    if user32.GetMonitorInfoW(monitor, ctypes.byref(mi)):
-                                        params.rgrc[0] = mi.rcWork
+                            # Client area == full window rect in every state (removes the native
+                            # frame). Do NOT shrink it to the work area when maximized: Qt sizes
+                            # the layered-window blit (UpdateLayeredWindowIndirect) from the frame
+                            # geometry, so a client rect smaller than the window rect makes every
+                            # flush fail and the screen keeps a stale, restored-size image. The
+                            # maximize overhang is instead padded with transparent margins by
+                            # MainWindow (see get_maximized_overhang).
                             return True, 0
                     elif msg.message == WM_NCHITTEST:
                         x = ctypes.c_short(msg.lParam & 0xFFFF).value
@@ -254,6 +270,64 @@ def is_windows_11() -> bool:
         return False
     try:
         return sys.getwindowsversion().build >= 22000
+    except Exception:
+        return False
+
+
+def get_maximized_overhang(hwnd: int):
+    """
+    Returns (left, top, right, bottom) physical-pixel overhang of a maximized window
+    beyond its monitor work area (Windows parks the invisible resize border of a
+    maximized WS_THICKFRAME window off-screen, typically 8px per edge). Returns
+    (0, 0, 0, 0) when the window is not maximized or on any failure.
+    """
+    if sys.platform != "win32":
+        return (0, 0, 0, 0)
+    try:
+        h = wintypes.HWND(hwnd)
+        if not user32.IsZoomed(h):
+            return (0, 0, 0, 0)
+        win = RECT()
+        if not user32.GetWindowRect(h, ctypes.byref(win)):
+            return (0, 0, 0, 0)
+        monitor = user32.MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST)
+        if not monitor:
+            return (0, 0, 0, 0)
+        mi = MONITORINFO()
+        mi.cbSize = ctypes.sizeof(MONITORINFO)
+        if not user32.GetMonitorInfoW(monitor, ctypes.byref(mi)):
+            return (0, 0, 0, 0)
+        work = mi.rcWork
+        return (
+            max(0, work.left - win.left),
+            max(0, work.top - win.top),
+            max(0, win.right - work.right),
+            max(0, win.bottom - work.bottom),
+        )
+    except Exception:
+        return (0, 0, 0, 0)
+
+
+def set_window_blur(hwnd: int, enabled: bool) -> bool:
+    """
+    Enables or disables the native DWM blur-behind (frosted glass) effect for a
+    top-level window via SetWindowCompositionAttribute (Windows 10 1607+ / 11).
+    The tint and opacity come from the widget's own RGBA stylesheet; DWM blurs
+    whatever is behind the window's translucent pixels. Returns True on success.
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        fn = getattr(user32, "SetWindowCompositionAttribute", None)
+        if fn is None:
+            return False
+        accent = ACCENTPOLICY(ACCENT_ENABLE_BLURBEHIND if enabled else ACCENT_DISABLED, 0, 0, 0)
+        data = WINDOWCOMPOSITIONATTRIBDATA(
+            WCA_ACCENT_POLICY,
+            ctypes.cast(ctypes.pointer(accent), ctypes.c_void_p),
+            ctypes.sizeof(accent),
+        )
+        return bool(fn(wintypes.HWND(hwnd), ctypes.byref(data)))
     except Exception:
         return False
 

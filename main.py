@@ -3,6 +3,7 @@ Custom-Calculator Entry Point.
 Initializes High-DPI support, application lifecycle, and main UI.
 """
 
+import os
 from pathlib import Path
 import sys
 from PyQt6.QtCore import Qt
@@ -13,9 +14,24 @@ from src.ui.main_window import MainWindow
 from src.version import APP_VERSION
 
 
+def _app_base_dir() -> Path:
+    """Folder that holds the app: the .exe folder when frozen, else the project root."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
 def main():
     # Install robust crash logging and PyInstaller safe stream handler immediately
     install_crash_handler()
+
+    # Settings, history and custom themes live in '<app folder>/data'. Launching from a pinned
+    # taskbar icon, a shortcut with another "Start in" folder, or a terminal elsewhere would
+    # otherwise read/write a different (or unwritable) 'data' folder and appear to lose them.
+    try:
+        os.chdir(_app_base_dir())
+    except OSError:
+        pass
 
     # Set Windows AppUserModelID so taskbar groups and shows the native app icon
     if sys.platform == "win32":

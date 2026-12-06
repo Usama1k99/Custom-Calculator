@@ -9,6 +9,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-07 (Official Release)
+
+### Fixed
+- Maximized window not expanding on screen (`src/ui/native_window.py`, `src/ui/main_window.py`):
+  - Root cause: Windows maximizes a `WS_THICKFRAME` window with an 8px off-screen overhang, but `WM_NCCALCSIZE` shrank the client area back to the work area. Qt sizes its layered-window blit (`UpdateLayeredWindowIndirect`) from the frame geometry, so every flush failed silently and the screen kept the stale restored-size image while Qt believed the window was maximized. Headless/offscreen screenshots and `QWidget.grab()` bypass the compositor, which hid the bug.
+  - The client area now always equals the window rect, and the overhang is padded with transparent, click-through margins computed per monitor (`get_maximized_overhang`), also on multi-monitor moves.
+- Window blur never worked (`src/ui/native_window.py`, `src/ui/theme_manager.py`): there was no blur implementation at all. Added native DWM blur-behind (`set_window_blur`, active while transparency is on and the window is restored). The stylesheet also painted the translucent background on both `QMainWindow` and the central widget, double-blending the alpha (0.85 became ~0.98, so transparency was barely visible) and filling the rounded corners; `QMainWindow` is now transparent.
+- Changing the theme while maximized left the previous theme's background behind (`src/ui/main_window.py`).
+- Results were truncated (not rounded) to 10 decimals and literals were parsed through floats, producing wrong answers such as `1 / 3 x 3 = 0.9999999999`, `10 / 3 x 3 = 9.9999999999` and `sqr(sqrt(2)) = 1.9999999997` (`src/core/engine.py`, `src/core/state.py`):
+  - Results are rounded to 16 significant digits (Windows Calculator precision); literals keep their exact decimal value; sqrt, ln, log, log2, e^x, 10^x, 2^x, x^2, x^3 and 1/x use exact 36-digit Decimal math; trig/hyperbolic results drop float noise (e.g. `acos(0.5)` in degrees is `60`, not `60.00000000000001`); pi and e use 36-digit constants.
+  - Chaining from a displayed result (Ans, unary results, percentages, bracket groups, memory recall, repeated equals) reuses the exact value behind the rounded display.
+- `A op B + C%` took the percentage of only the nearest number (`2 x 3 + 10%` gave 6.3 instead of 6.6; `5 - 3 + 10%` gave 2.3 instead of 2.2) (`src/core/engine.py`).
+- `10^400` and similar large-but-valid results reported "Overflow"; the limit is now 1e9999 (`src/core/engine.py`).
+- Typing a digit after `%` appended to the computed percentage (`50 + 10%` then `4` evaluated `50 + 54`) (`src/core/state.py`).
+- Typing a number after a closing bracket was silently ignored; it now means implicit multiplication (`(2 + 3)4 = 20`), and unary keys after a bracket apply to the whole group (`sqr((2 + 3))`) (`src/core/state.py`).
+- `5 + = =` did not repeat the operation (`src/core/state.py`).
+- Memory keys: MS / M+ / M- ignored a typed number (they only used the last `=` result) and MR did nothing for grouped numbers such as `1,234`; storing 0 now also counts as a stored value (`src/core/state.py`, `src/ui/main_window.py`).
+- Programmer mode (`src/core/engine.py`, `src/core/state.py`, `src/ui/keypad_widget.py`, `src/ui/main_window.py`):
+  - Input was locked to HEX while results were shown in decimal (`FF + 1` showed `256`), plain digits typed in HEX were read as decimal (`10 + 1` gave 11 instead of 0x11), and the saved `programmer_radix` setting was never used.
+  - Division produced fractions (`10 / 3 = 3.33...`); Programmer math is now signed 64-bit integer math with truncating division, QWORD wrap-around and two's complement display for HEX/OCT/BIN.
+  - The key labelled "CE" performed a full clear.
+- Primary display auto-shrink never applied because the theme stylesheet's `font-size: 44px` overrode `setFont()`; long numbers were clipped (16 typed digits showed 12). The fitted size now starts at 44px and shrinks only as far as the available width requires (`src/ui/display_widget.py`).
+- Expression ribbon was cut at 45 characters regardless of window width, and clicking it restored the truncated text as a different formula; it now elides by pixel width and always restores the full formula (`src/ui/display_widget.py`).
+- The application-wide Enter / `=` filter hijacked other inputs (history search box, theme dialog fields, other windows) and evaluated the calculator instead (`src/ui/main_window.py`).
+- Keyboard digits pressed in converter, date or graphing modes edited the hidden calculator expression; they are now routed to the converter or ignored (`src/ui/main_window.py`, `src/ui/converter_view.py`).
+- Converter (`src/ui/converter_view.py`):
+  - Results were limited to 6 significant digits (`12345678 cm` showed `123457 m`); now up to 12.
+  - Inexact conversion factors (km/h, knots, ounces, stone, acres, horsepower, PSI, radians) replaced with exact values.
+  - Live currency sync never completed: the worker thread used `QTimer.singleShot`, which never fires outside a Qt thread, leaving "Syncing live rates..." and a disabled button forever. Results now reach the GUI thread through a queued Qt signal.
+  - Free-text input accepted letters; partial input like `-` flashed "Invalid input".
+- History export crashed the app (crash report) when the CSV target was open in another program; it now shows an error message. CSV is written with a BOM so Excel shows math symbols correctly (`src/ui/history_drawer.py`).
+- Settings, history and custom themes were read from the current working directory, so launching from a pinned taskbar icon or a shortcut with another "Start in" folder appeared to lose them; the app now always uses its own folder (`main.py`).
+
+### Added
+- Programmer radix panel showing the current value in HEX / DEC / OCT / BIN; click a row to switch radix, converting the whole expression on screen. The choice is saved (`programmer_radix`).
+- Programmer keypad: `mod`, `CE`, `(` and `)` fill the previously empty key slots; `%` on the keyboard is modulo in Programmer mode.
+- Converter keypad: backspace (themed SVG icon) and `+/-` (Temperature only, matching Windows Calculator); keyboard input works while the converter is shown.
+- Keypad labels scale with key size, so large or maximized windows no longer show tiny text.
+- History search shows "No matching calculations" instead of an empty panel.
+- Regression test suite `tests/test_regression_fixes.py` (30 tests) covering every fix above.
+- Release tooling: `scripts/build_release.py` builds the standalone executable and copies it to `release_binaries/v<major>/v<semver>/`; `scripts/publish_release.py` also keeps that local copy.
+
 ## [1.0.0] - 2026-11-20 (Official Release)
 
 ### Added

@@ -11,7 +11,7 @@ from typing import Optional
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QFrame, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
-    QPushButton, QScrollArea, QWidget, QFileDialog, QApplication, QDialog
+    QPushButton, QScrollArea, QWidget, QFileDialog, QApplication, QDialog, QMessageBox
 )
 from src.database.history_db import HistoryDB
 from src.ui.title_bar import DialogTitleBar
@@ -306,6 +306,12 @@ class HistoryDrawer(QFrame):
         self.clear_rendered_cards()
 
         matches = self.db.search_calculations(text.strip())
+        if not matches:
+            empty_lbl = QLabel("No matching calculations")
+            empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty_lbl.setProperty("class", "historyEmpty")
+            self.cards_layout.insertWidget(0, empty_lbl)
+            return
         effective_limit = getattr(self, "_display_limit", 50)
         for m in matches[:effective_limit]:
             card = self._create_calc_card(m)
@@ -320,12 +326,22 @@ class HistoryDrawer(QFrame):
 
     def _export_to_csv(self):
         path, _ = QFileDialog.getSaveFileName(self, "Export History to CSV", "calculator_history.csv", "CSV Files (*.csv)")
-        if path:
+        if not path:
+            return
+        try:
             grouped = self.db.get_grouped_history()
-            with open(path, "w", newline="", encoding="utf-8") as f:
+            # utf-8-sig so Excel shows symbols such as the square root and division signs correctly
+            with open(path, "w", newline="", encoding="utf-8-sig") as f:
                 writer = csv.writer(f)
                 writer.writerow(["Session", "Mode", "Expression", "Result", "Timestamp"])
                 for s in grouped:
                     for c in s["calculations"]:
                         writer.writerow([s["session_name"], c["mode"], c["expression"], c["result"], c["timestamp"]])
+        except OSError as exc:
+            # e.g. the target file is open in Excel (PermissionError) or the drive is read-only
+            QMessageBox.warning(
+                self, "Export Failed",
+                f"The history could not be saved to:\n{path}\n\n"
+                f"Close the file if it is open in another program and try again.\n({exc.strerror or exc})"
+            )
 

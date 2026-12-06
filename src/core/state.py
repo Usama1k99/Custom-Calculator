@@ -4,9 +4,12 @@ Manages distinct Expression Trail vs. Active Token, CE vs C,
 unary operations, repeated equals chaining, and edge-case sanitization.
 """
 
-from decimal import Decimal
+import re
+from decimal import Decimal, InvalidOperation
 from typing import Optional, Callable
-from src.core.engine import MathEngine, is_expression_incomplete
+from src.core.engine import (
+    MathEngine, is_expression_incomplete, format_int_in_radix, parse_int_in_radix
+)
 from src.database.history_db import HistoryDB
 from src.core.crash_reporter import record_breadcrumb
 from src.core.input_validator import is_char_allowed, sanitize_leading_zeros
@@ -60,6 +63,14 @@ UNARY_DISPLAY_TEMPLATES = {
 }
 
 
+# A displayed (formatted) number token, e.g. "1,234.5", "0.3333333333333333", "1e+21"
+_NUM_TOKEN = re.compile(r'(?<![\w.,])\d[\d,]*(?:\.\d+)?(?:e[+-]\d+)?(?![\w.])')
+# A Programmer-mode number token (uppercase radix digits, optional DEC grouping)
+_PROG_TOKEN = re.compile(r'\b[0-9A-F][0-9A-F,]*\b')
+_KNOWN_OPS = ("+", "-", "*", "/", "×", "÷", "−", "AND", "OR", "XOR", "<<", ">>", "mod", "%")
+_MAX_PRECISE_ENTRIES = 64
+
+
 class CalculatorState:
     def __init__(self, engine: MathEngine, db: HistoryDB, on_state_changed: Callable):
         self.engine = engine
@@ -84,6 +95,152 @@ class CalculatorState:
 
         self.last_result: Optional[Decimal] = None
         self.memory_value: Decimal = Decimal("0")
+        self.memory_has_value: bool = False
+
+        # Full-precision values behind rounded display strings (e.g. "0.3333333333333333" -> 1/3),
+        # so chaining from a displayed result never compounds display rounding (1/3 = x 3 = 1).
+        self._precise_values: dict = {}
+        self._after_close_paren = False
+        self._last_committed_val = "0"
+
+    # ─── PRECISION / RADIX HELPERS ───────────────────────────────────
+    def _radix_arg(self) -> Optional[str]:
+        return getattr(self, "radix", "DEC") if self.mode == "Programmer" else None
+
+    def _fmt(self, value: Decimal) -> str:
+        return self.engine.format_number(value, mode=self.mode, radix=self._radix_arg())
+
+    def _remember(self, display: str, value: Optional[Decimal]):
+        """Registers the exact value behind a rounded display string."""
+        if self.mode == "Programmer" or value is None or not display:
+            return
+        key = display.lstrip("-")
+        if not _NUM_TOKEN.fullmatch(key):
+            return
+        try:
+            if not value.is_finite() or value == 0:
+                return
+        except AttributeError:
+            return
+        self._precise_values.pop(key, None)
+        self._precise_values[key] = abs(value)
+        while len(self._precise_values) > _MAX_PRECISE_ENTRIES:
+            self._precise_values.pop(next(iter(self._precise_values)))
+
+    def _with_precise(self, expr: str) -> str:
+        if not self._precise_values or self.mode == "Programmer":
+            return expr
+        def _sub(m):
+            v = self._precise_values.get(m.group(0))
+            return str(v) if v is not None else m.group(0)
+        return _NUM_TOKEN.sub(_sub, expr)
+
+    def _eval(self, expr: str, allow_incomplete: bool = True):
+        return self.engine.evaluate(
+            self._with_precise(expr), mode=self.mode,
+            allow_incomplete=allow_incomplete, radix=self._radix_arg()
+        )
+
+    def _token_value(self, token: str) -> Optional[Decimal]:
+        """Numeric value of a displayed token, using the exact value when known."""
+        if not token:
+            return None
+        try:
+            if self.mode == "Programmer":
+                return Decimal(parse_int_in_radix(token, getattr(self, "radix", "DEC")))
+            precise = self._precise_values.get(token.lstrip("-"))
+            if precise is not None:
+                return -precise if token.startswith("-") else precise
+            return Decimal(token.replace(",", ""))
+        except (InvalidOperation, ValueError):
+            return None
+
+    def current_value(self) -> Optional[Decimal]:
+        """The number currently shown in the primary display (used by MS / M+ / M-)."""
+        if self.has_error:
+            return None
+        if self.is_evaluated and self.last_result is not None:
+            return self.last_result
+        if self.active_token:
+            val = self._token_value(self.active_token)
+            if val is not None:
+                return val
+            ok, _, dec = self._eval(self.active_token)
+            return dec if ok else None
+        return self._token_value(getattr(self, "_last_committed_val", "0") or "0")
+
+    # ─── MEMORY ──────────────────────────────────────────────────────
+    def memory_store(self):
+        val = self.current_value()
+        if val is not None:
+            self.memory_value = val
+            self.memory_has_value = True
+            self._commit_displayed_number()
+
+    def memory_add(self, sign: int = 1):
+        val = self.current_value()
+        if val is not None:
+            self.memory_value = (self.memory_value if self.memory_has_value else Decimal(0)) + (val if sign >= 0 else -val)
+            self.memory_has_value = True
+            self._commit_displayed_number()
+
+    def memory_clear(self):
+        self.memory_value = Decimal("0")
+        self.memory_has_value = False
+
+    def memory_recall(self):
+        if not self.memory_has_value:
+            return
+        if self.has_error:
+            self.clear_all()
+        val_str = self._fmt(self.memory_value)
+        self._remember(val_str, self.memory_value)
+        if self.is_evaluated:
+            self.expression_trail = ""
+            self.is_evaluated = False
+        self.active_token = val_str
+        self.current_operand_repr = None
+        self.is_unary_active = True  # the next digit starts a new number
+        self._after_close_paren = False
+        self._notify()
+
+    def _commit_displayed_number(self):
+        """After MS / M+ / M-, typing a digit starts a fresh number (Windows behavior)."""
+        if self.active_token and not self.is_evaluated and not self.current_operand_repr:
+            self.is_unary_active = True
+
+    def set_radix(self, new_radix: str):
+        """Switches the Programmer radix, converting every number currently on screen."""
+        new = (new_radix or "DEC").upper()
+        old = (getattr(self, "radix", "DEC") or "DEC").upper()
+        self.radix = new
+        if self.mode != "Programmer" or old == new:
+            return
+
+        def conv_token(tok: str) -> str:
+            try:
+                return format_int_in_radix(parse_int_in_radix(tok, old), new)
+            except ValueError:
+                return tok
+
+        def conv_text(text: str) -> str:
+            if not text:
+                return text
+            return _PROG_TOKEN.sub(lambda m: conv_token(m.group(0)), text)
+
+        if not self.has_error and self.active_token:
+            neg = self.active_token.startswith("-")
+            body = conv_token(self.active_token.lstrip("-"))
+            self.active_token = f"-{body}" if neg and body != "0" else body
+        self.expression_trail = conv_text(self.expression_trail)
+        self.pinned_expression = conv_text(self.pinned_expression)
+        if self.current_operand_repr:
+            self.current_operand_repr = conv_text(self.current_operand_repr)
+        if self.last_operand_repeat:
+            self.last_operand_repeat = conv_token(self.last_operand_repeat)
+        if getattr(self, "_last_committed_val", None):
+            self._last_committed_val = conv_token(self._last_committed_val)
+        self._notify()
 
     def input_digit(self, char: str):
         record_breadcrumb("Input", f"Keyed digit '{char}'", mode=self.mode)
@@ -100,6 +257,17 @@ class CalculatorState:
 
         if self.mode == "Programmer" and rad == "HEX":
             char = char.upper()
+
+        if (self._after_close_paren and not self.is_evaluated and not self.has_error
+                and not self.current_operand_repr and self.expression_trail.rstrip().endswith(")")):
+            # Typing a number right after a closed group means implicit multiplication: (2+3)4 -> (2+3) x 4
+            self.expression_trail = f"{self.expression_trail.rstrip()} × "
+            self.active_token = "0." if char == "." else char
+            self.is_unary_active = False
+            self._after_close_paren = False
+            self._notify()
+            return
+        self._after_close_paren = False
 
         if self.is_unary_active:
             # Typing fresh digits after unary operation starts a brand new number
@@ -165,12 +333,14 @@ class CalculatorState:
         if self.has_error:
             return
 
-        KNOWN_OPS = ("+", "-", "*", "/", "×", "÷", "−", "AND", "OR", "XOR", "<<", ">>", "mod", "%")
+        KNOWN_OPS = _KNOWN_OPS
         committed_repr = self.current_operand_repr if self.current_operand_repr else self.active_token
+        self._after_close_paren = False
 
         if self.is_evaluated:
-            # Ans chaining: use the previous result as the base
-            res_str = self.engine.format_number(self.last_result) if self.last_result is not None else "0"
+            # Ans chaining: use the previous result as the base (exact value kept behind the display)
+            res_str = self._fmt(self.last_result) if self.last_result is not None else "0"
+            self._remember(res_str, self.last_result)
             self.expression_trail = f"{res_str} {op} "
             self._last_committed_val = res_str
             self.active_token = ""
@@ -210,20 +380,36 @@ class CalculatorState:
         if self.has_error:
             return
 
-        if self.active_token:
+        group_inner = None
+        if (self._after_close_paren and not self.is_evaluated and not self.current_operand_repr
+                and self.expression_trail.rstrip().endswith(")")):
+            # Unary right after a closed group applies to the whole group: sqr((2 + 3))
+            split = self._split_trailing_group()
+            if split:
+                prefix, group_inner = split
+        self._after_close_paren = False
+
+        if self.is_evaluated and self.last_result is not None:
+            operand_str = self._fmt(self.last_result)
+            self._remember(operand_str, self.last_result)
+        elif self.active_token:
             operand_str = self.active_token
-        elif self.is_evaluated and self.last_result is not None:
-            operand_str = self.engine.format_number(self.last_result)
         else:
             operand_str = "0"
 
-        success, val_str, dec_val = self.engine.evaluate(f"{func_type}({operand_str})", mode=self.mode)
+        success, val_str, dec_val = self._eval(f"{func_type}({operand_str})")
         if success and dec_val is not None:
+            if self.is_evaluated:
+                self.expression_trail = ""
             # Build Windows Calculator style operand representation
-            if self.current_operand_repr:
+            if group_inner is not None:
+                self.expression_trail = prefix
+                inner = group_inner
+            elif self.current_operand_repr:
                 inner = self.current_operand_repr
             else:
                 inner = operand_str
+            self._remember(val_str, dec_val)
 
             template = UNARY_DISPLAY_TEMPLATES.get(func_type, f"{func_type}({{x}})")
             self.current_operand_repr = template.format(x=inner)
@@ -243,13 +429,15 @@ class CalculatorState:
         - Standalone ('B%'): calculates B / 100.
         """
         record_breadcrumb("Input", "Percentage (%)", trail=self.expression_trail, active=self.active_token)
-        if self.has_error:
+        if self.has_error or self.mode == "Programmer":
             return
+        self._after_close_paren = False
 
         # If active_token is empty, check if we have a base or evaluated value
         if not self.active_token:
             if self.is_evaluated and self.last_result is not None:
-                self.active_token = self.engine.format_number(self.last_result)
+                self.active_token = self._fmt(self.last_result)
+                self._remember(self.active_token, self.last_result)
                 self.is_evaluated = False
             elif not self.expression_trail:
                 return
@@ -263,33 +451,27 @@ class CalculatorState:
 
         if matched_op:
             preceding_expr = trail_clean[:-len(matched_op)].strip()
-            succ, _, base_dec = self.engine.evaluate(preceding_expr, mode=self.mode) if preceding_expr else (True, "0", Decimal("0"))
+            succ, _, base_dec = self._eval(preceding_expr) if preceding_expr else (True, "0", Decimal("0"))
             base_val = base_dec if (succ and base_dec is not None) else Decimal("0")
 
-            try:
-                act_str = self.active_token.replace(",", "") if self.active_token else str(base_val)
-                act_val = Decimal(act_str)
-            except Exception:
+            act_val = self._token_value(self.active_token) if self.active_token else base_val
+            if act_val is None:
                 act_val = base_val
 
             if matched_op in ("+", "-", "−"):
                 pct_val = base_val * (act_val / Decimal("100"))
             else:  # *, /, ×, ÷, mod
                 pct_val = act_val / Decimal("100")
-
-            self.active_token = self.engine.format_number(pct_val)
-            self.current_operand_repr = None
-            self._notify()
         else:
-            try:
-                act_str = self.active_token.replace(",", "") if self.active_token else "0"
-                act_val = Decimal(act_str)
-            except Exception:
-                act_val = Decimal("0")
-            pct_val = act_val / Decimal("100")
-            self.active_token = self.engine.format_number(pct_val)
-            self.current_operand_repr = None
-            self._notify()
+            act_val = self._token_value(self.active_token) if self.active_token else Decimal("0")
+            pct_val = (act_val if act_val is not None else Decimal("0")) / Decimal("100")
+
+        self.active_token = self._fmt(pct_val)
+        self._remember(self.active_token, pct_val)
+        self.current_operand_repr = None
+        # The percentage result is a computed value: the next digit starts a new number
+        self.is_unary_active = True
+        self._notify()
 
     def negate(self):
         """
@@ -299,10 +481,13 @@ class CalculatorState:
         if self.has_error:
             return
 
+        self._after_close_paren = False
         if self.is_evaluated and self.last_result is not None:
-            prev_token = self.engine.format_number(self.last_result)
+            prev_token = self._fmt(self.last_result)
             self.last_result = -self.last_result
-            self.active_token = self.engine.format_number(self.last_result)
+            self.active_token = self._fmt(self.last_result)
+            self._remember(self.active_token, self.last_result)
+            self.expression_trail = ""
             self.current_operand_repr = f"negate({prev_token})"
             self.is_evaluated = False
         elif self.current_operand_repr:
@@ -335,6 +520,10 @@ class CalculatorState:
         record_breadcrumb("Input", "Backspace", active=self.active_token)
         if self.has_error or self.is_evaluated:
             self.clear_all()
+            return
+        if self._after_close_paren:
+            # The display only previews the closed group's computed value; like Windows
+            # Calculator, a computed value cannot be edited digit by digit.
             return
 
         if self.current_operand_repr or self.is_unary_active:
@@ -400,6 +589,8 @@ class CalculatorState:
         self.is_evaluated = False
         self.has_error = False
         self.last_op_repeat = None
+        self._after_close_paren = False
+        self._last_committed_val = "0"
         self._notify()
 
     def input_parenthesis(self, paren: str):
@@ -410,6 +601,7 @@ class CalculatorState:
         if paren == "(":
             if self.open_parentheses_count >= 50:
                 return
+            self._after_close_paren = False
 
             if self.is_evaluated:
                 self.expression_trail = "("
@@ -469,18 +661,41 @@ class CalculatorState:
             self.current_operand_repr = None
 
             # Show evaluated inner value of the closed bracket group in active token display
-            last_open = self.expression_trail.rfind("(")
-            if last_open != -1:
-                sub_expr = self.expression_trail[last_open:]
-                succ, val_str, _ = self.engine.evaluate(sub_expr, mode=self.mode)
+            split = self._split_trailing_group()
+            if split:
+                succ, val_str, dec = self._eval(split[1])
                 if succ and val_str:
                     self.active_token = val_str
+                    self._remember(val_str, dec)
                 else:
                     self.active_token = "0"
             else:
                 self.active_token = "0"
+            self._after_close_paren = True
 
             self._notify()
+
+    def _split_trailing_group(self):
+        """Splits a trail ending with a balanced '(...)' group into (prefix, group_text)."""
+        trail = self.expression_trail.rstrip()
+        if not trail.endswith(")"):
+            return None
+        depth = 0
+        for i in range(len(trail) - 1, -1, -1):
+            ch = trail[i]
+            if ch == ")":
+                depth += 1
+            elif ch == "(":
+                depth -= 1
+                if depth == 0:
+                    # Keep a preceding function name / unary prefix (e.g. "√(" or "sqr(") with the group
+                    j = i
+                    while j > 0 and (trail[j - 1].isalnum() or trail[j - 1] in "√³²/^_"):
+                        j -= 1
+                    if j > 0 and trail[j - 1] not in " (":
+                        j = i
+                    return trail[:j], trail[j:]
+        return None
 
     def evaluate(self):
         """
@@ -495,11 +710,13 @@ class CalculatorState:
         # ─── CASE A: REPEATED EQUALS CHAINING ────────────────────────
         if self.is_evaluated and self.last_op_repeat and self.last_operand_repeat:
             op, operand = self.last_op_repeat, self.last_operand_repeat
-            base = self.engine.format_number(self.last_result) if self.last_result else "0"
+            base = self._fmt(self.last_result) if self.last_result is not None else "0"
+            self._remember(base, self.last_result)
             expr_to_eval = f"{base} {op} {operand}"
-            success, result_str, dec_val = self.engine.evaluate(expr_to_eval, mode=self.mode)
+            success, result_str, dec_val = self._eval(expr_to_eval)
             if success and dec_val is not None:
                 self.last_result = dec_val
+                self._remember(result_str, dec_val)
                 self.pinned_expression = f"{expr_to_eval} ="
                 self.active_token = result_str
                 self._record_history(expr_to_eval, result_str)
@@ -552,17 +769,24 @@ class CalculatorState:
             else:
                 expr_to_eval = self.expression_trail.strip()
 
-        # Capture repeat operation components
+        # Capture repeat operation components ("2 + 3 = =" repeats "+ 3"; "5 + = =" repeats "+ 5")
         tokens = expr_to_eval.split()
-        KNOWN_OPS = ("+", "-", "*", "/", "×", "÷", "−", "AND", "OR", "XOR", "<<", ">>", "mod", "%")
-        if len(tokens) >= 3 and tokens[-2] in KNOWN_OPS:
+        plain_number = _PROG_TOKEN if self.mode == "Programmer" else _NUM_TOKEN
+        self.last_op_repeat = None
+        self.last_operand_repeat = None
+        if len(tokens) >= 3 and tokens[-2] in _KNOWN_OPS and plain_number.fullmatch(tokens[-1].lstrip("-")):
             self.last_op_repeat = tokens[-2]
             self.last_operand_repeat = tokens[-1]
+        elif len(tokens) >= 2 and tokens[-1] in _KNOWN_OPS and plain_number.fullmatch(tokens[-2].lstrip("-")):
+            self.last_op_repeat = tokens[-1]
+            self.last_operand_repeat = tokens[-2]
+        self._after_close_paren = False
 
-        success, result_str, dec_val = self.engine.evaluate(expr_to_eval, mode=self.mode)
+        success, result_str, dec_val = self._eval(expr_to_eval)
 
         if success and dec_val is not None:
             self.last_result = dec_val
+            self._remember(result_str, dec_val)
             self.pinned_expression = f"{display_formula} ="
             self.is_evaluated = True
             self.active_token = result_str
@@ -583,6 +807,9 @@ class CalculatorState:
 
     def restore_expression(self, expr: str):
         self.clear_all()
+        expr = (expr or "").replace("...", " ").strip()
+        if expr.endswith("="):
+            expr = expr[:-1].strip()
         tokens = expr.strip().split()
         if tokens:
             self.active_token = sanitize_leading_zeros(tokens[-1], self.mode)
@@ -631,7 +858,7 @@ class CalculatorState:
                 )
                 if has_expr_features:
                     try:
-                        success, val, _ = self.engine.evaluate(full_expr, mode=self.mode, allow_incomplete=False)
+                        success, val, _ = self._eval(full_expr, allow_incomplete=False)
                         if success and val and val != self.active_token:
                             live_ghost = val
                     except Exception:

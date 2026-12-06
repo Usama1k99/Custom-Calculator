@@ -34,6 +34,14 @@ def publish(token: str) -> bool:
         print("dist/CustomCalculator.exe not found! Please build the executable before publishing.")
         return False
 
+    # Guarantee local release_binaries presence in release_binaries/v<major>/v<semver>/
+    import shutil
+    parts = APP_VERSION.lstrip("v").split(".")
+    major = parts[0] if parts else "0"
+    rel_dir = Path(f"release_binaries/v{major}/v{APP_VERSION}")
+    rel_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(exe_path, rel_dir / "CustomCalculator.exe")
+
     tag_name = f"v{APP_VERSION}"
     headers = {
         "Authorization": f"Bearer {token}",

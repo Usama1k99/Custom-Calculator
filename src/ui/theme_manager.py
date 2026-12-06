@@ -428,7 +428,9 @@ class ThemeManager:
         return f"""
         /* ─── ROOT WINDOW & CENTRAL CONTAINER ──────────────────────── */
         QMainWindow {{
-            background-color: {bg_window};
+            /* Transparent: the central widget paints the (rounded) window body. Painting
+               the window here too double-blends the alpha and fills the rounded corners. */
+            background-color: transparent;
         }}
         QWidget#CentralWidget {{
             background-color: {bg_window};
@@ -602,6 +604,27 @@ class ThemeManager:
         }}
         QPushButton.equalsKey:pressed {{
             background-color: {bg_equals_active};
+        }}
+
+        /* ─── PROGRAMMER RADIX PANEL (HEX / DEC / OCT / BIN) ─────── */
+        QPushButton.radixRow {{
+            background-color: transparent;
+            color: {t['text_secondary']};
+            border: none;
+            border-left: 3px solid transparent;
+            border-radius: 0px;
+            text-align: left;
+            padding: 3px 10px;
+            font-size: 13px;
+            font-family: 'Cascadia Mono', 'Consolas', monospace;
+        }}
+        QPushButton.radixRow:hover {{
+            background-color: {bg_num_hover};
+        }}
+        QPushButton.radixRow:checked {{
+            color: {t['text_primary']};
+            font-weight: 600;
+            border-left: 3px solid {t['accent_primary']};
         }}
 
         /* ─── MODERN WINDOWS 11 FLUENT SCROLLBAR ─────────────────── */

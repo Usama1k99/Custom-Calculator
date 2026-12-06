@@ -13,12 +13,12 @@ Replicates Windows Calculator UI/UX:
 import os
 from pathlib import Path
 import sys
-from PyQt6.QtCore import Qt, QPoint, QSize, QTimer, QEvent
+from PyQt6.QtCore import Qt, QPoint, QSize, QTimer, QEvent, QMargins
 from PyQt6.QtGui import QIcon, QKeyEvent, QMouseEvent, QCursor
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QFrame, QLabel, QPushButton, QStackedWidget, QApplication,
-    QSizePolicy
+    QSizePolicy, QLineEdit, QAbstractSpinBox, QTextEdit, QPlainTextEdit, QComboBox
 )
 from src.core.config import ConfigManager
 from src.core.engine import MathEngine, AngleMode
@@ -32,7 +32,7 @@ from src.database.history_db import HistoryDB
 from src.ui.theme_manager import ThemeManager
 from src.ui.title_bar import CustomTitleBar
 from src.ui.native_window import (
-    apply_native_window_frame,
+    apply_native_window_frame, get_maximized_overhang, set_window_blur,
     HTMAXBUTTON, HTCLIENT, HTCAPTION,
     HTLEFT, HTRIGHT, HTTOP, HTBOTTOM,
     HTTOPLEFT, HTTOPRIGHT, HTBOTTOMLEFT, HTBOTTOMRIGHT
@@ -246,6 +246,12 @@ class MainWindow(QMainWindow):
         self.keypad.parenthesisClicked.connect(self.state.input_parenthesis)
         self.keypad.angleModeToggled.connect(self._on_angle_mode_toggled)
         self.keypad.feToggled.connect(self._on_fe_toggled)
+        self.keypad.radixSelected.connect(self.set_radix)
+        saved_radix = str(self.config.get("programmer_radix", "DEC") or "DEC").upper()
+        if saved_radix not in ("HEX", "DEC", "OCT", "BIN"):
+            saved_radix = "DEC"
+        self.keypad.current_radix = saved_radix
+        self.state.radix = saved_radix
 
         calc_page_layout.addWidget(self.keypad, stretch=1)
         self.stack.addWidget(self.calc_page)
@@ -291,16 +297,90 @@ class MainWindow(QMainWindow):
         if app_inst:
             app_inst.installEventFilter(self)
 
+    def _is_window_maximized(self) -> bool:
+        """Qt state OR native Win32 zoom state (Aero Snap can maximize without Qt knowing yet)."""
+        is_max = self.isMaximized()
+        if sys.platform == "win32" and not is_max and getattr(self, "_win32_setup_done", False):
+            try:
+                import ctypes
+                is_max = bool(ctypes.windll.user32.IsZoomed(ctypes.c_void_p(int(self.winId()))))
+            except Exception:
+                pass
+        return is_max
+
+    def _sync_window_chrome(self):
+        """
+        Keeps native window chrome consistent with the maximize state:
+        - Maximized: Windows parks an invisible ~8px resize border off-screen. The client
+          area intentionally covers it (see native_window WM_NCCALCSIZE), so pad the
+          content with transparent margins to keep it exactly inside the work area.
+        - Blur-behind is enabled only while transparency is on and the window is restored
+          (maximized windows are drawn opaque, and blur must not bleed into the overhang).
+        - Maximized windows use square, opaque, borderless styling from the current theme.
+        """
+        if not getattr(self, "_win32_setup_done", False):
+            return
+        is_max = self._is_window_maximized()
+
+        margins = QMargins(0, 0, 0, 0)
+        if sys.platform == "win32" and is_max:
+            try:
+                l, t, r, b = get_maximized_overhang(int(self.winId()))
+                dpr = self.devicePixelRatioF() or 1.0
+                margins = QMargins(*(int(round(v / dpr)) for v in (l, t, r, b)))
+            except Exception:
+                pass
+        if self.contentsMargins() != margins:
+            self.setContentsMargins(margins)
+
+        want_blur = bool(self.config.get("transparency_enabled", True)) and not is_max
+        if sys.platform == "win32" and want_blur != getattr(self, "_blur_active", None):
+            try:
+                set_window_blur(int(self.winId()), want_blur)
+            except Exception:
+                pass
+            self._blur_active = want_blur
+
+        if hasattr(self, "root_container") and self.root_container:
+            if is_max:
+                bg_window = self.theme_mgr.current_tokens.get("bg_base", "#202020")
+                style = f"QWidget#CentralWidget {{ background-color: {bg_window}; border-radius: 0px; border: none; }}"
+            else:
+                style = ""
+            if self.root_container.styleSheet() != style:
+                self.root_container.setStyleSheet(style)
+                self.root_container.update()
+
     def _on_equals_clicked(self):
         self.state.evaluate()
         self.keypad.flash_button("=")
+
+    def _is_calculator_key_target(self, watched) -> bool:
+        """
+        True only for key events aimed at THIS window's calculator surface. The application-wide
+        filter must not hijack Enter / '=' typed into other inputs (history search, theme
+        dialog fields, combo boxes) or into other windows and dialogs.
+        """
+        if not isinstance(watched, QWidget):
+            return False
+        try:
+            if watched.window() is not self:
+                return False
+        except RuntimeError:
+            return False
+        text_inputs = (QLineEdit, QAbstractSpinBox, QTextEdit, QPlainTextEdit, QComboBox)
+        if isinstance(watched, text_inputs) and watched is not getattr(self.display, "primary_display", None):
+            return False
+        return True
 
     def eventFilter(self, watched, event):
         if event.type() == QEvent.Type.KeyPress:
             key = event.key()
             text = event.text()
             if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Equal) or text == "=":
-                if hasattr(self, "stack") and hasattr(self, "calc_page") and self.stack.currentWidget() == self.calc_page:
+                if (hasattr(self, "stack") and hasattr(self, "calc_page")
+                        and self.stack.currentWidget() == self.calc_page
+                        and self._is_calculator_key_target(watched)):
                     self._on_equals_clicked()
                     return True
         return super().eventFilter(watched, event)
@@ -334,6 +414,15 @@ class MainWindow(QMainWindow):
         count = getattr(self.state, "open_parentheses_count", 0)
         self.keypad.update_open_parentheses_count(count)
 
+        # Programmer radix panel mirrors the displayed value in HEX / DEC / OCT / BIN
+        if self.state.mode == "Programmer" and not self.state.has_error:
+            val = self.state.current_value()
+            if val is not None:
+                try:
+                    self.keypad.update_radix_values(int(val))
+                except (ValueError, OverflowError):
+                    pass
+
     def _toggle_sidebar(self):
         is_visible = not self.sidebar.isVisible()
         if is_visible:
@@ -362,7 +451,11 @@ class MainWindow(QMainWindow):
     def _switch_mode(self, mode: str, save_config: bool = True):
         record_breadcrumb("Navigation", f"Switched mode to '{mode}'")
         self.mode_title.setText(mode)
+        prev_mode = self.state.mode
         self.state.mode = mode
+        if (prev_mode == "Programmer") != (mode == "Programmer"):
+            # Integer radix values and decimal values are not interchangeable: start clean
+            self.state.clear_all()
         self.sidebar.set_current_mode(mode)
 
         if mode in ("Standard", "Scientific", "Programmer"):
@@ -433,11 +526,17 @@ class MainWindow(QMainWindow):
             self.resize(total_min_w, self.height())
 
     def set_radix(self, radix: str):
+        radix = (radix or "DEC").upper()
+        if radix not in ("HEX", "DEC", "OCT", "BIN"):
+            return
+        # Convert numbers already on screen into the new radix before switching input rules
+        self.state.set_radix(radix)
         if hasattr(self, "keypad"):
             self.keypad.set_radix(radix)
         if hasattr(self, "display"):
             self.display.set_mode(self.state.mode, radix)
         self.state.radix = radix
+        self.config.set("programmer_radix", radix)
 
     def _toggle_history_drawer(self):
         is_visible = not self.history_drawer.isVisible()
@@ -580,10 +679,13 @@ class MainWindow(QMainWindow):
             self.history_drawer.update_theme_icons(text_color)
         if hasattr(self, "graphing_page"):
             self.graphing_page.set_theme_tokens(tokens)
+        if hasattr(self, "converter_page") and hasattr(self.converter_page, "update_theme_icons"):
+            self.converter_page.update_theme_icons(text_color)
         if hasattr(self, "title_bar") and hasattr(self.title_bar, "update_theme_icons"):
             self.title_bar.update_theme_icons(text_color)
 
         self._apply_window_opacity()
+        self._sync_window_chrome()
         self.update()
 
     def _apply_window_opacity(self):
@@ -602,32 +704,28 @@ class MainWindow(QMainWindow):
         self.state._notify()
 
     # ─── MEMORY OPERATIONS ───────────────────────────────────────────
+    # Memory keys act on the number currently SHOWN (typed or computed), like Windows Calculator
     def _memory_clear(self):
-        self.state.memory_value = 0
+        self.state.memory_clear()
         self._update_memory_buttons()
 
     def _memory_recall(self):
-        if self.state.memory_value:
-            val_str = self.engine.format_number(self.state.memory_value)
-            self.state.input_digit(val_str)
+        self.state.memory_recall()
 
     def _memory_add(self):
-        if self.state.last_result:
-            self.state.memory_value += self.state.last_result
+        self.state.memory_add(1)
         self._update_memory_buttons()
 
     def _memory_sub(self):
-        if self.state.last_result:
-            self.state.memory_value -= self.state.last_result
+        self.state.memory_add(-1)
         self._update_memory_buttons()
 
     def _memory_store(self):
-        if self.state.last_result:
-            self.state.memory_value = self.state.last_result
+        self.state.memory_store()
         self._update_memory_buttons()
 
     def _update_memory_buttons(self):
-        has_mem = bool(self.state.memory_value)
+        has_mem = bool(getattr(self.state, "memory_has_value", False))
         self.mem_widgets["MC"].setEnabled(has_mem)
         self.mem_widgets["MR"].setEnabled(has_mem)
 
@@ -651,6 +749,16 @@ class MainWindow(QMainWindow):
             elif key == Qt.Key.Key_C:
                 self.display.copy_to_clipboard()
                 return
+
+        # Keys typed while a converter / date / graph page is shown must never edit the hidden
+        # calculator expression: hand them to the active page (or ignore them).
+        current_page = self.stack.currentWidget() if hasattr(self, "stack") else None
+        if current_page is not None and current_page is not getattr(self, "calc_page", None):
+            handler = getattr(current_page, "handle_key_press", None)
+            if callable(handler) and handler(event):
+                return
+            super().keyPressEvent(event)
+            return
 
         # 1. Factorial (!) in Scientific mode (Num Row Shift+1 or Key_Exclam)
         if key == Qt.Key.Key_Exclam or text == "!":
@@ -682,10 +790,14 @@ class MainWindow(QMainWindow):
             self.state.input_operator("+")
             self.keypad.flash_button("+")
             return
-        # Percentage (Num Row Shift+5)
+        # Percentage (Num Row Shift+5); in Programmer mode '%' is the modulo operator
         elif key == Qt.Key.Key_Percent or text == "%":
-            self.state.input_percentage()
-            self.keypad.flash_button("%")
+            if self.state.mode == "Programmer":
+                self.state.input_operator("mod")
+                self.keypad.flash_button("mod")
+            else:
+                self.state.input_percentage()
+                self.keypad.flash_button("%")
             return
         # Subtraction (Numpad - or Num Row -)
         elif (key == Qt.Key.Key_Minus or text in ("-", "−")) and not (modifiers & Qt.KeyboardModifier.ShiftModifier):
@@ -746,7 +858,7 @@ class MainWindow(QMainWindow):
             if Qt.Key.Key_A <= key <= Qt.Key.Key_F or (text and text.upper() in "ABCDEF"):
                 char = text.upper() if (text and text.upper() in "ABCDEF") else chr(ord('A') + (key - Qt.Key.Key_A))
                 self.state.input_digit(char)
-                self.keypad.flash_button(char)
+                self.keypad.flash_button("C " if char == "C" else char)
                 return
 
         # 10. Controls (Backspace, Clear, Clear Entry)
@@ -771,14 +883,7 @@ class MainWindow(QMainWindow):
             if self.isMinimized():
                 return
 
-            is_max = self.isMaximized()
-            if sys.platform == "win32":
-                try:
-                    import ctypes
-                    hwnd = int(self.winId())
-                    is_max = is_max or bool(ctypes.windll.user32.IsZoomed(ctypes.c_void_p(hwnd)))
-                except Exception:
-                    pass
+            is_max = self._is_window_maximized()
 
             if hasattr(self, "title_bar"):
                 if hasattr(self.title_bar, "update_maximize_state"):
@@ -797,29 +902,21 @@ class MainWindow(QMainWindow):
                 except Exception:
                     pass
 
-            if hasattr(self, "root_container") and self.root_container:
-                # Toggle root_container corner rounding (0px when maximized, 8px when restored)
-                tokens = getattr(self.theme_mgr, "current_tokens", {})
-                bg_window = tokens.get("bg_base", "#202020")
-                if is_max:
-                    self.root_container.setStyleSheet(f"QWidget#CentralWidget {{ background-color: {bg_window}; border-radius: 0px; border: none; }}")
-                else:
-                    self.root_container.setStyleSheet("")
-                self.root_container.update()
+            self._sync_window_chrome()
             self.update()
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        # Maximized windows moved across monitors (Win+Shift+Arrow) get a new overhang
+        if self._is_window_maximized():
+            self._sync_window_chrome()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         w = self.width()
         h = self.height()
-        is_max = self.isMaximized()
-        if sys.platform == "win32":
-            try:
-                import ctypes
-                hwnd = int(self.winId())
-                is_max = is_max or bool(ctypes.windll.user32.IsZoomed(ctypes.c_void_p(hwnd)))
-            except Exception:
-                pass
+        is_max = self._is_window_maximized()
+        self._sync_window_chrome()
         if not is_max:
             self.config.set("window_width", w, auto_save=False)
             self.config.set("window_height", h, auto_save=False)
